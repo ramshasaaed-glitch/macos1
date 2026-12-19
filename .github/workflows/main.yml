@@ -1,0 +1,169 @@
+name: VNC macOS (Experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: "Install karne wali apps (space se alag, Homebrew naam, jaise: vlc iterm2)"
+        required: false
+        default: ""
+
+jobs:
+  remote:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Install and Connect Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          brew install tailscale
+          BREW_BIN="$(brew --prefix)/bin"
+
+          # Tailscale daemon background mein chalao
+          sudo nohup "$BREW_BIN/tailscaled" > /tmp/tailscaled.log 2>&1 &
+          sleep 8
+
+          sudo "$BREW_BIN/tailscale" up --authkey="$TS_KEY" --accept-dns=false --hostname="gh-mac-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          TS_IP=""
+          for i in $(seq 1 10); do
+            TS_IP="$("$BREW_BIN/tailscale" ip -4 | head -n1 || true)"
+            if [ -n "$TS_IP" ]; then break; fi
+            sleep 5
+          done
+
+          if [ -z "$TS_IP" ]; then
+            echo "Tailscale IP assigned nahi hui. Log:"
+            tail -n 30 /tmp/tailscaled.log || true
+            exit 1
+          fi
+          echo "Tailscale IP: $TS_IP"
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+
+      - name: Install My Apps
+        env:
+          APPS: ${{ inputs.apps }}
+        run: |
+          if [ -z "$(echo "$APPS" | tr -d '[:space:],')" ]; then
+            echo "Koi app list nahi di, skip."
+            exit 0
+          fi
+
+          FAILED=""
+          TOTAL=0
+          for app in $(echo "$APPS" | tr ',' ' '); do
+            TOTAL=$((TOTAL + 1))
+            echo "=== Installing: $app ==="
+            if brew install "$app" || brew install --cask "$app"; then
+              echo "OK: $app"
+            else
+              echo "FAILED: $app"
+              FAILED="$FAILED $app"
+            fi
+          done
+
+          echo "=== Install summary ==="
+          echo "Total: $TOTAL | Failed apps:${FAILED:- none}"
+          exit 0
+
+      - name: Enable Screen Sharing (VNC)
+        run: |
+          # Mac ko sone se roko
+          nohup caffeinate -d -i -s > /dev/null 2>&1 &
+
+          # Mac ka login (username + password) banao, VNC isi se login hota hai
+          USER_PASS="$(openssl rand -hex 6)"
+          echo "MAC_PASS=$USER_PASS" >> "$GITHUB_ENV"
+
+          sudo dscl . -passwd /Users/runner "$USER_PASS" || true
+          sudo sysadminctl -addUser vncuser -fullName "VNC User" -password "$USER_PASS" -admin || true
+
+          USERS_OK=""
+          for u in runner vncuser; do
+            if dscl . -authonly "$u" "$USER_PASS" > /dev/null 2>&1; then
+              USERS_OK="$USERS_OK $u"
+            fi
+          done
+          USERS_OK="${USERS_OK# }"
+          echo "Kaam karne wale usernames: ${USERS_OK:-koi nahi}"
+          echo "MAC_USERS=${USERS_OK:-none}" >> "$GITHUB_ENV"
+
+          KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+
+          LISTENING=0
+          for attempt in $(seq 1 4); do
+            echo "VNC setup attempt $attempt/4"
+
+            sudo "$KICK" -activate -configure -access -on -allowAccessFor -allUsers -privs -all -restart -agent || true
+
+            if [ "$attempt" -ge 2 ]; then
+              # Backup tareeqa: Screen Sharing service seedha on karo
+              sudo launchctl enable system/com.apple.screensharing || true
+              sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist || true
+              sudo launchctl kickstart -k system/com.apple.screensharing || true
+            fi
+
+            for j in $(seq 1 8); do
+              sleep 3
+              if nc -z -w 2 127.0.0.1 5900; then LISTENING=1; break; fi
+            done
+
+            if [ "$LISTENING" = "1" ]; then
+              echo "Port 5900 khul gaya (attempt $attempt)"
+              break
+            fi
+            echo "Port 5900 abhi band hai, dobara koshish..."
+          done
+
+          if [ "$LISTENING" != "1" ]; then
+            echo "WARNING: Port 5900 khula nahi. macOS ne VNC on karne se roka ho sakta hai."
+            sw_vers || true
+          fi
+
+      - name: Screen Capture Test and TCC Grant (Experimental)
+        run: |
+          echo "=== Console user ==="
+          stat -f "%Su" /dev/console || true
+          echo "=== Displays ==="
+          system_profiler SPDisplaysDataType 2>&1 | head -n 20 || true
+
+          echo "=== TEST 1: screencapture (grant se pehle) ==="
+          rm -f /tmp/shot1.png
+          screencapture -x /tmp/shot1.png 2>&1 || true
+          if [ -s /tmp/shot1.png ]; then echo "RESULT1: screenshot BAN GAYA"; else echo "RESULT1: screenshot NAHI bana (display ya permission nahi)"; fi
+
+          echo "=== TCC grant try (screen capture + accessibility) ==="
+          TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          NOW="$(date +%s)"
+          for client in com.apple.screensharing.agent com.apple.RemoteDesktop.agent; do
+            for service in kTCCServiceScreenCapture kTCCServiceAccessibility kTCCServiceListenEvent; do
+              sudo sqlite3 "$TCC_DB" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) VALUES ('$service','$client',0,2,4,1,'UNUSED',0,$NOW);" 2>&1 \
+                && echo "OK: $service -> $client" \
+                || echo "FAIL: $service -> $client (SIP ya DB lock)"
+            done
+          done
+
+          sudo killall tccd 2>/dev/null || true
+          KICK="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+          sudo "$KICK" -restart -agent || true
+          sleep 5
+
+          echo "=== TEST 2: screencapture (grant ke baad) ==="
+          rm -f /tmp/shot2.png
+          screencapture -x /tmp/shot2.png 2>&1 || true
+          if [ -s /tmp/shot2.png ]; then echo "RESULT2: screenshot BAN GAYA"; else echo "RESULT2: screenshot NAHI bana"; fi
+
+      - name: Maintain Connection
+        run: |
+          echo "=== VNC ACCESS ==="
+          echo "Address: $TAILSCALE_IP:5900"
+          echo "Username: $MAC_USERS (inme se koi ek likhein)"
+          echo "Password: $MAC_PASS"
+          echo "=================="
+
+          while true; do
+            echo "[$(date)] macOS VNC Active"
+            sleep 300
+          done
